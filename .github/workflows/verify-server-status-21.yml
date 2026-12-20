@@ -1,0 +1,67 @@
+name: Verify published Apache status
+
+on:
+  push:
+    branches: [verify/server-status-21]
+    paths: [.github/workflows/verify-server-status-21.yml]
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Apache status from loopback and a separate container
+        shell: bash
+        env:
+          STATUS_TEST_IMAGE: ghcr.io/sakujakira/5etools-docker@sha256:91956d44904e86faa6b32140274dc4a15d3b188b1183632250ea328b51c91848
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d)
+          network="server-status-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          server="${network}-httpd"
+          cleanup() {
+            local result=$?
+            if [[ "$result" != 0 ]]; then
+              docker logs --tail 30 "$server" 2>/dev/null || true
+            fi
+            docker rm -f "$server" >/dev/null 2>&1 || true
+            docker network rm "$network" >/dev/null 2>&1 || true
+            rm -r -- "$fixture"
+          }
+          trap cleanup EXIT
+
+          printf '%s\n' '{"version":"0.0.0"}' > "$fixture/package.json"
+          printf '%s\n' 'Apache verification' > "$fixture/index.html"
+          chmod a+rx "$fixture"
+          chmod a+r "$fixture/package.json" "$fixture/index.html"
+
+          docker pull "$STATUS_TEST_IMAGE"
+          docker network create --internal "$network" >/dev/null
+          docker run --detach --pull never --name "$server" --network "$network" \
+            --env OFFLINE_MODE=TRUE \
+            --mount "type=bind,src=${fixture},dst=/usr/local/apache2/htdocs,readonly" \
+            "$STATUS_TEST_IMAGE" >/dev/null
+
+          local_status=
+          for attempt in {1..20}; do
+            local_status=$(docker exec "$server" curl --silent --max-time 2 \
+              --output /dev/null --write-out '%{http_code}' http://127.0.0.1/server-status || true)
+            if [[ "$local_status" == 200 ]]; then
+              break
+            fi
+            sleep 1
+          done
+
+          request_from_peer() {
+            docker run --rm --pull never --network "$network" --entrypoint curl "$STATUS_TEST_IMAGE" \
+              --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' "http://${server}$1"
+          }
+
+          peer_root=$(request_from_peer /)
+          peer_status=$(request_from_peer /server-status)
+          printf 'Loopback /server-status: HTTP %s\n' "$local_status"
+          printf 'Separate container /: HTTP %s\n' "$peer_root"
+          printf 'Separate container /server-status: HTTP %s\n' "$peer_status"
+          [[ "$local_status" == 200 && "$peer_root" == 200 && "$peer_status" == 403 ]]
