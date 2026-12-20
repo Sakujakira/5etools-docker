@@ -197,7 +197,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
   - git/jq: Required for git operations and JSON parsing
   - su-exec: Not currently used but available for future use
 - Uses `printf` (not `echo`) to add `/server-status` endpoint to httpd.conf with proper newlines
-- `/server-status` endpoint exposed to all IPs (security consideration: information disclosure risk)
+- `/server-status` uses Apache's `Require local` to allow only local connections.
 - Healthcheck endpoint: `http://localhost/` (checks main page returns 200)
 - Container runs as root, but Apache worker processes run as PUID:PGID (Apache's native User/Group directives)
 
@@ -274,7 +274,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 - ✅ **Zero Critical/High CVEs** in latest local Trivy check (2026-02-15)
 - ℹ️ Local spot-check numbers change over time (example on 2026-02-15: 2 total CVEs, 1 Medium, 1 Low with `--ignore-unfixed`)
 - ✅ **Security visibility** via GitHub Security tab (SARIF reports)
-- ⚠️ `/server-status` endpoint exposed to all IPs (information disclosure - consider restricting)
+- ✅ `/server-status` restricted to local connections
 - ℹ️ Apache master process runs as root (standard practice, required for port binding and config reading)
 
 ## Branch Strategy

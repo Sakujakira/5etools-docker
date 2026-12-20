@@ -17,10 +17,9 @@ RUN apk upgrade --no-cache && \
 
 RUN printf '<Location /server-status>\n\
     SetHandler server-status\n\
-    Order deny,allow\n\
-    Allow from all\n\
+    Require local\n\
 </Location>\n' \
->> /usr/local/apache2/conf/httpd.conf
+>> /usr/local/apache2/conf/httpd.conf && httpd -t
 
 # htdocs clean + chown
 WORKDIR /usr/local/apache2/htdocs/
