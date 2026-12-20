@@ -289,6 +289,8 @@ Then your `index.json` should look like:
 }
 ```
 
+Online rebuilds preserve an existing `htdocs/homebrew/` directory, including its `index.json` and custom files. On a fresh install without that directory, any upstream `homebrew/` directory is installed normally.
+
 **Note**: The `IS_DEPLOYED` flag in `js/utils.js` is automatically set to the deployed version number during the build process (properly quoted as a string literal), enabling homebrew support. You don't need to manually edit this file.
 
 Note the commas after each entry except the last in each array.

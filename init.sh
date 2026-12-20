@@ -49,7 +49,7 @@ init_git() {
     git config --global user.name "AutoDeploy"
     git config --global pull.rebase false # Squelch nag message
     git config --global --add safe.directory '/usr/local/apache2/htdocs' # Disable directory ownership checking, required for mounted volumes
-    git clone --depth=1 "$DL_LINK" . # clone the repo with no files and no object history
+    git clone --depth=1 "$DL_LINK" . # Clone into the empty staging directory.
 }
 
 start_httpd_workers_unprevileged() {
@@ -80,25 +80,63 @@ build_project() {
 
 cleanup_working_build_directory() {
     # Remove any build artifacts that are not needed for the server to run
-    rm -rf /usr/local/apache2/htdocs/node_modules \
-        /usr/local/apache2/htdocs/.git \
-        /usr/local/apache2/htdocs/.github \
-        /usr/local/apache2/htdocs/.gitignore \
-        /usr/local/apache2/htdocs/.gitattributes \
-        /usr/local/apache2/htdocs/.dockerignore \
-        /usr/local/apache2/htdocs/.editorconfig \
-        /usr/local/apache2/htdocs/Dockerfile \
-        /usr/local/apache2/htdocs/CONTRIBUTING.md \
-        /usr/local/apache2/htdocs/favicon_source_files.zip \
-        /usr/local/apache2/htdocs/ISSUE_TEMPLATE.md \
-        /usr/local/apache2/htdocs/img/.node-version \
-        /usr/local/apache2/htdocs/img/NOTES_AUTOMATION.md \
-        /usr/local/apache2/htdocs/img/NOTES_FAVICON.md \
-        /usr/local/apache2/htdocs/img/SVGs.zip \
-        /usr/local/apache2/htdocs/LICENSE.md
+    rm -rf ./node_modules \
+        ./.git \
+        ./.github \
+        ./.gitignore \
+        ./.gitattributes \
+        ./.dockerignore \
+        ./.editorconfig \
+        ./Dockerfile \
+        ./CONTRIBUTING.md \
+        ./favicon_source_files.zip \
+        ./ISSUE_TEMPLATE.md \
+        ./img/.node-version \
+        ./img/NOTES_AUTOMATION.md \
+        ./img/NOTES_FAVICON.md \
+        ./img/SVGs.zip \
+        ./LICENSE.md
 
-        sed -i '/globalThis\.IS_DEPLOYED = undefined;/s/undefined/"'"${VERSION}"'"/' "/usr/local/apache2/htdocs/js/utils.js" 
+    sed -i '/globalThis\.IS_DEPLOYED = undefined;/s/undefined/"'"${VERSION}"'"/' "./js/utils.js"
 }
+
+# Build outside the document root before modifying the mounted installation.
+# Keep the user-managed homebrew entry in place, even if it is a separate mount.
+rebuild_project() (
+    stage=$(mktemp -d /usr/local/apache2/.5etools-build.XXXXXX)
+    trap 'rm -rf -- "$stage"' 0
+    trap 'exit 1' HUP INT TERM
+
+    cd "$stage"
+    init_git
+    build_project
+    # Do not publish a build with missing or malformed version metadata.
+    jq -e '.version | strings | length > 0' package.json >/dev/null
+
+    htdocs=/usr/local/apache2/htdocs
+    # Remove the old version marker first. Publish the new one last so that a
+    # failed install is retried rather than mistaken for a completed update.
+    rm -f -- "$htdocs/package.json"
+    for entry in "$htdocs"/* "$htdocs"/.[!.]* "$htdocs"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        [ "${entry##*/}" = homebrew ] && continue
+        rm -rf -- "$entry"
+    done
+
+    for entry in ./* ./.[!.]* ./..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "${entry##*/}" in
+            package.json) continue ;;
+            homebrew)
+                if [ -e "$htdocs/homebrew" ] || [ -L "$htdocs/homebrew" ]; then
+                    continue
+                fi
+                ;;
+        esac
+        mv -- "$entry" "$htdocs/"
+    done
+    mv -- package.json "$htdocs/"
+)
 
 cleanup_working_img_directory() {
     # Since the img Repo is very large, we will move the .git directory to a different location to save space and reduce the attack surface. 
@@ -151,32 +189,18 @@ cd /usr/local/apache2/htdocs || exit
 printf " === Checking directory permissions for /usr/local/apache2/htdocs\n"
 ls -ld /usr/local/apache2/htdocs
 
-# We will check package.json Version instead of using git commands to check the version, since we don't want to have .git artifacts in the htdocs directory.
-# Also after building with npm we will have several new files in the directory, which would make it difficult to use git commands to check the version.
-# Since this is small Repo throwing everything out and redownloading it is not a big deal, but we want to avoid unnecessary downloads if the version is already up to date.
-# Therefore we will check the version in package.json and only pull from git if the version is different from the remote version. If the version is the same, we will skip pulling from git and just start the server.
+# Use package.json to identify a completed local installation without retaining .git.
+local_version=
+if [ -f /usr/local/apache2/htdocs/package.json ]; then
+    local_version=$(jq -er '.version | strings | select(length > 0)' /usr/local/apache2/htdocs/package.json) || local_version=
+fi
+
 printf " === Using GitHub mirror at %s\n" "$DL_LINK"
-if [ ! -f "/usr/local/apache2/htdocs/package.json" ]; then
-    printf " === No existing package.json found, assuming empty directory\n"
-    printf " === Cleaning directory before git clone\n"
-    rm -rf /usr/local/apache2/htdocs/* /usr/local/apache2/htdocs/.[!.]* /usr/local/apache2/htdocs/..?* # Remove all files/dirs to ensure clean clone
-    printf " === No existing git repository, creating one\n"
-    init_git
-    build_project
-elif [ -f "/usr/local/apache2/htdocs/package.json" ] && [ "$(jq -r .version /usr/local/apache2/htdocs/package.json)" = "${VERSION#v}" ]; then
+if [ -n "$local_version" ] && [ "$local_version" = "${VERSION#v}" ]; then
     printf " === Local version matches remote version (%s), skipping git pull\n" "$VERSION"
-elif [ -f "/usr/local/apache2/htdocs/package.json" ] && [ "$(jq -r .version /usr/local/apache2/htdocs/package.json)" != "${VERSION#v}" ]; then
-    printf " === Local version does not match remote version, resetting local files\n"
-    rm -rf /usr/local/apache2/htdocs/* /usr/local/apache2/htdocs/.[!.]* /usr/local/apache2/htdocs/..?* # Remove all files in htdocs, including dotfiles such as .git
-    init_git
-    build_project
 else
-    printf " === Unexpected state, exiting\n"
-    printf " === Probably means that package.json is malformed.\n"
-    printf " === Resetting the local files...\n"
-    rm -rf /usr/local/apache2/htdocs/* /usr/local/apache2/htdocs/.[!.]* /usr/local/apache2/htdocs/..?* # Remove all files in htdocs, including dotfiles such as .git
-    init_git
-    build_project
+    printf " === Building missing or outdated installation (target: %s)\n" "$VERSION"
+    rebuild_project
 fi
 
 # Now we should have a package.json file in place, we can check for the version and print it. 
