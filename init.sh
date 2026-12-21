@@ -9,6 +9,15 @@ IMG_LINK=${IMG_LINK:-https://github.com/5etools-mirror-3/5etools-img.git}
 VERSION=""
 OFFLINE_MODE=${OFFLINE_MODE:-FALSE}
 IMG=${IMG:-FALSE}
+IMG_CACHE=${IMG_CACHE:-TRUE}
+
+# Reserved paths used only for cacheless image installations.
+image_dir=/usr/local/apache2/htdocs/img
+image_git_dir=/root/.cache/git/.git
+image_retired_cache=/root/.cache/git/.5etools-img-retired
+image_stage=/usr/local/apache2/.5etools-img-stage
+image_publish=/usr/local/apache2/htdocs/.5etools-img-publish
+image_revision=.5etools-img-revision
 SEO_OPTION=${SEO_OPTION:-FALSE}
 NPM_AUDIT_FORCE_FIX=${NPM_AUDIT_FORCE_FIX:-FALSE}
 
@@ -117,12 +126,21 @@ rebuild_project() (
     jq -e '.version | strings | length > 0' package.json >/dev/null
 
     htdocs=/usr/local/apache2/htdocs
+    # In cacheless mode the image repository owns img independently of the
+    # source release. Keep it until an image update has been staged.
+    preserve_images=FALSE
+    if [ "$IMG" = TRUE ] && [ "$IMG_CACHE" = FALSE ] && [ -d "$image_dir" ]; then
+        preserve_images=TRUE
+    fi
     # Remove the old version marker first. Publish the new one last so that a
     # failed install is retried rather than mistaken for a completed update.
     rm -f -- "$htdocs/package.json"
     for entry in "$htdocs"/* "$htdocs"/.[!.]* "$htdocs"/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         [ "${entry##*/}" = homebrew ] && continue
+        if [ "$preserve_images" = TRUE ] && [ "${entry##*/}" = img ]; then
+            continue
+        fi
         rm -rf -- "$entry"
     done
 
@@ -130,6 +148,11 @@ rebuild_project() (
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         case "${entry##*/}" in
             package.json) continue ;;
+            img)
+                if [ "$preserve_images" = TRUE ]; then
+                    continue
+                fi
+                ;;
             homebrew)
                 if [ -e "$htdocs/homebrew" ] || [ -L "$htdocs/homebrew" ]; then
                     continue
@@ -143,15 +166,188 @@ rebuild_project() (
 
 cleanup_working_img_directory() {
     # Git metadata stays outside the document root throughout the update.
-    # Remove files that are not needed by the server.
-    rm -rf /usr/local/apache2/htdocs/img/LICENSE \
-        /usr/local/apache2/htdocs/img/.github \
-        /usr/local/apache2/htdocs/img/.gitignore \
-        /usr/local/apache2/htdocs/img/.gitattributes \
-        /usr/local/apache2/htdocs/img/.dockerignore \
-        /usr/local/apache2/htdocs/img/.editorconfig \
-        /usr/local/apache2/htdocs/img/Dockerfile
+    # This function also runs against the temporary clone in cacheless mode.
+    rm -rf -- "$1/LICENSE" "$1/.github" "$1/.gitignore" \
+        "$1/.gitattributes" "$1/.dockerignore" "$1/.editorconfig" "$1/Dockerfile"
 }
+
+path_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+image_error() {
+    printf ' === Image update error: %s\n' "$*" >&2
+    exit 1
+}
+
+# Renaming a separately mounted img directory could turn into a copy/remove
+# across filesystems. Refuse nested mounts before touching managed paths.
+reject_image_mounts() {
+    [ -r /proc/self/mountinfo ] || image_error 'Cannot verify image directory mount boundaries.'
+    if awk -v path="$1" '$5 == path || index($5, path "/") == 1 { found=1 } END { exit !found }' /proc/self/mountinfo; then
+        image_error "Separate or nested mount at $1; cacheless publication requires the normal htdocs and git-cache mounts."
+    fi
+}
+
+# These fixed, reserved directories belong to a single container startup.
+# Never delete a nonempty directory that we cannot identify as ours.
+create_image_temp_dir() {
+    mkdir -- "$1"
+    printf '%s\n' '5etools-docker image update v1' > "$1/.managed"
+}
+
+check_image_temp_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] || image_error "Unexpected path: $1"
+    reject_image_mounts "$1"
+    if [ ! -f "$1/.managed" ] || [ -L "$1/.managed" ] || \
+        [ "$(cat "$1/.managed")" != '5etools-docker image update v1' ]; then
+        # A kill immediately after mkdir can leave an empty directory.
+        rmdir -- "$1" || image_error "Unrecognized image update directory: $1"
+        return 1
+    fi
+}
+
+# Keep the ownership marker until payload deletion is complete, otherwise
+# SIGKILL during cleanup could make an owned directory look unrecognized.
+remove_image_temp_dir() {
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        path_exists "$entry" || continue
+        [ "${entry##*/}" = .managed ] && continue
+        rm -rf -- "$entry"
+    done
+    rm -f -- "$1/.managed"
+    rmdir -- "$1"
+}
+
+cleanup_image_stage() {
+    if path_exists "$image_stage" && check_image_temp_dir "$image_stage"; then
+        remove_image_temp_dir "$image_stage"
+    fi
+}
+
+cleanup_retired_image_cache() {
+    # A previous successful publication may have been interrupted while
+    # removing the retired cache. Complete only that already-authorized
+    # cleanup; never remove a live .git directory here.
+    if path_exists "$image_retired_cache" && check_image_temp_dir "$image_retired_cache"; then
+        remove_image_temp_dir "$image_retired_cache"
+    fi
+}
+
+image_revision_matches() {
+    [ -d "$1" ] && [ ! -L "$1" ] && \
+        [ -f "$1/$image_revision" ] && [ ! -L "$1/$image_revision" ] && \
+        [ "$(cat "$1/$image_revision")" = "$2" ]
+}
+
+# Publication takes place on the htdocs filesystem: first prepare the new
+# directory, then rename the old directory aside and rename the new one in.
+# Recover before a source rebuild or Apache start, including offline mode.
+recover_image_publish() {
+    if ! path_exists "$image_publish" || ! check_image_temp_dir "$image_publish"; then
+        return 0
+    fi
+    if path_exists "$image_publish/previous"; then
+        reject_image_mounts "$image_dir"
+        [ -d "$image_publish/previous" ] && [ ! -L "$image_publish/previous" ] || \
+            image_error 'Unexpected previous image directory.'
+        if ! path_exists "$image_dir"; then
+            mv -- "$image_publish/previous" "$image_dir"
+        elif path_exists "$image_publish/new" || \
+            ! [ -f "$image_publish/expected" ] || \
+            ! image_revision_matches "$image_dir" "$(cat "$image_publish/expected")"; then
+            image_error 'Ambiguous image publication; inspect both directories before restarting.'
+        else
+            # Keep expected and .managed until previous is entirely gone,
+            # so a kill during this cleanup can be recovered on restart.
+            rm -rf -- "$image_publish/previous"
+        fi
+    fi
+    remove_image_temp_dir "$image_publish"
+}
+
+check_cacheless_paths() {
+    reject_image_mounts "$image_dir"
+    reject_image_mounts "$image_git_dir"
+    if path_exists "$image_dir"; then
+        [ -d "$image_dir" ] && [ ! -L "$image_dir" ] || \
+            image_error 'Cacheless mode requires a normal img directory in htdocs.'
+        if path_exists "$image_dir/.git"; then
+            image_error 'Unexpected .git in the image directory; inspect interrupted update.'
+        fi
+    fi
+    # IMG_CACHE=FALSE opts in to removal of the derived cache, but only
+    # when it is a recognizable Git directory for the configured remote.
+    if path_exists "$image_git_dir"; then
+        [ -d "$image_git_dir" ] && [ ! -L "$image_git_dir" ] || \
+            image_error 'Unexpected Git cache path.'
+        git --git-dir="$image_git_dir" rev-parse --git-dir >/dev/null || \
+            image_error 'Unrecognized image Git cache.'
+        cache_origin=$(git --git-dir="$image_git_dir" config --get remote.origin.url) || \
+            image_error 'Image Git cache has no origin; inspect it before removing.'
+        [ "$cache_origin" = "$IMG_LINK" ] || \
+            image_error 'Image Git cache belongs to another origin; inspect it before removing.'
+    fi
+}
+
+remove_image_git_cache() {
+    # Called only after the installed revision has been verified/published.
+    if path_exists "$image_git_dir"; then
+        check_cacheless_paths
+        # Rename in the cache volume first. A hard interruption during rm
+        # cannot leave a half-deleted live repository blocking a restart.
+        create_image_temp_dir "$image_retired_cache"
+        mv -- "$image_git_dir" "$image_retired_cache/previous"
+        cleanup_retired_image_cache
+    fi
+}
+
+update_images_without_cache() (
+    check_cacheless_paths
+    # Only the URL hash and Git commit (not the URL or any credentials) are
+    # stored beside the images so a marker follows its own htdocs volume.
+    origin_hash=$(printf '%s' "$IMG_LINK" | sha256sum | awk '{ print $1 }')
+    remote_head=$(git ls-remote --exit-code -- "$IMG_LINK" HEAD)
+    remote_commit=$(printf '%s\n' "$remote_head" | awk '$2 == "HEAD" { print $1 }')
+    case "$remote_commit" in
+        ''|*[!0-9a-f]*) image_error 'Invalid remote image revision.' ;;
+    esac
+    case "${#remote_commit}" in 40|64) ;; *) image_error 'Invalid remote image revision length.' ;; esac
+
+    if image_revision_matches "$image_dir" "$origin_hash $remote_commit"; then
+        printf '%s\n' ' === Image revision unchanged, skipping image download.'
+        remove_image_git_cache
+        exit 0
+    fi
+
+    # Clone outside the document root, and publish only after a complete
+    # checkout. The actual checkout commit, not the earlier HEAD query,
+    # goes into the marker (the remote may have changed in the meantime).
+    trap 'status=$?; trap - 0; recover_image_publish; cleanup_image_stage; exit "$status"' 0
+    trap 'exit 1' HUP INT TERM
+    create_image_temp_dir "$image_stage"
+    git -c core.compression=6 clone --depth=1 --no-tags -- "$IMG_LINK" "$image_stage/new"
+    installed_commit=$(git -C "$image_stage/new" rev-parse --verify HEAD)
+    revision="$origin_hash $installed_commit"
+    if path_exists "$image_stage/new/$image_revision"; then
+        image_error 'Image repository contains the reserved revision marker.'
+    fi
+    cleanup_working_img_directory "$image_stage/new"
+    rm -rf -- "$image_stage/new/.git"
+    printf '%s\n' "$revision" > "$image_stage/new/$image_revision"
+
+    # Copy to the target filesystem while the old directory remains intact.
+    create_image_temp_dir "$image_publish"
+    printf '%s\n' "$revision" > "$image_publish/expected"
+    mv -- "$image_stage/new" "$image_publish/new"
+    if path_exists "$image_dir"; then
+        mv -- "$image_dir" "$image_publish/previous"
+    fi
+    mv -- "$image_publish/new" "$image_dir"
+    image_revision_matches "$image_dir" "$revision" || image_error 'Published image revision missing.'
+    recover_image_publish
+    remove_image_git_cache
+)
 
 ###################################################################################################
 #################################### !Main script starts here! ####################################             
@@ -162,6 +358,10 @@ print_startup_info
 # If User and group don't exist, create them. If they do exist, ignore the error and continue.
 addgroup -g "$PGID" appgroup 2>/dev/null || true
 adduser -D -u "$PUID" appuser -G appgroup  2>/dev/null || true
+
+recover_image_publish
+cleanup_image_stage
+cleanup_retired_image_cache
 
 # If the user doesn't want to update from a source, 
 # check for local version.
@@ -179,6 +379,14 @@ if [ "$OFFLINE_MODE" = "TRUE" ]; then
     printf " === No local version detected. Exiting.\n"
     exit 1
   fi
+fi
+
+if [ "$IMG" = TRUE ]; then
+    case "$IMG_CACHE" in
+        TRUE) ;;
+        FALSE) check_cacheless_paths ;;
+        *) image_error 'IMG_CACHE must be TRUE or FALSE.' ;;
+    esac
 fi
 
 get_remote_version
@@ -217,9 +425,11 @@ fi
 
 # Use the existing cache format, but operate on the image worktree directly.
 # Fetch/reset are separate commands so a failed fetch cannot start Apache.
-if [ "$IMG" = "TRUE" ]; then
-    img_dir=/usr/local/apache2/htdocs/img
-    img_git_dir=/root/.cache/git/.git
+if [ "$IMG" = TRUE ] && [ "$IMG_CACHE" = FALSE ]; then
+    update_images_without_cache
+elif [ "$IMG" = TRUE ]; then
+    img_dir=$image_dir
+    img_git_dir=$image_git_dir
     if [ -e "$img_dir/.git" ] || [ -L "$img_dir/.git" ]; then
         printf '%s\n' 'Unexpected image .git in document root; inspect interrupted update before proceeding.' >&2
         exit 1
@@ -253,8 +463,9 @@ if [ "$IMG" = "TRUE" ]; then
     esac
     img_tracking_ref="refs/remotes/origin/${img_ref#refs/heads/}"
     img_git fetch --depth=1 --no-tags origin "+$img_ref:$img_tracking_ref"
+    rm -f -- "$img_dir/$image_revision"
     img_git reset --hard "$img_tracking_ref"
-    cleanup_working_img_directory
+    cleanup_working_img_directory "$img_dir"
 fi
 
 # Since git ran as root, we need to change ownership of the htdocs and logs directories to the non-root user.

@@ -53,7 +53,7 @@ for name in adduser addgroup chown node; do
 done
 chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH"
-export DL_LINK="file://$tmp/upstream" OFFLINE_MODE=FALSE IMG=FALSE SEO_OPTION=FALSE NPM_AUDIT_FORCE_FIX=FALSE
+export DL_LINK="file://$tmp/upstream" OFFLINE_MODE=FALSE IMG=FALSE IMG_CACHE=TRUE SEO_OPTION=FALSE NPM_AUDIT_FORCE_FIX=FALSE
 export STARTED="$tmp/apache-started"
 apache="$tmp/apache"
 htdocs="$apache/htdocs"
@@ -274,3 +274,261 @@ cmp "$img_upstream/second.png" "$htdocs/img/second.png"
 test ! -e "$htdocs/img/.git"
 assert_homebrew
 printf '%s\n' 'PASS: fresh and existing image caches follow custom default branch'
+
+# Cacheless image mode (new and legacy installations).
+export REAL_GIT=$(command -v git)
+export REAL_MV=$(command -v mv)
+export GIT_CALLS="$tmp/git-calls"
+export TEST_IMAGE_DIR="$htdocs/img"
+cat > "$tmp/bin/git" <<'GIT'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GIT_CALLS"
+if [ "${FAIL_IMG_CLONE:-0}" = 1 ]; then
+    case "$*" in *'clone '*'.5etools-img-stage/new') exit 17 ;; esac
+fi
+exec "$REAL_GIT" "$@"
+GIT
+cat > "$tmp/bin/mv" <<'MV'
+#!/bin/sh
+if [ "${FAIL_IMG_PUBLISH:-0}" = 1 ]; then
+    case "$*" in *'.5etools-img-publish/new '"$TEST_IMAGE_DIR") exit 18 ;; esac
+fi
+exec "$REAL_MV" "$@"
+MV
+chmod +x "$tmp/bin/git" "$tmp/bin/mv"
+
+image_marker="$htdocs/img/.5etools-img-revision"
+publish="$htdocs/.5etools-img-publish"
+stage="$apache/.5etools-img-stage"
+run_bad() {
+    rm -f -- "$STARTED"
+    if sh "$tmp/init.sh" > "$tmp/startup.log" 2>&1; then
+        echo 'Expected startup failure' >&2
+        exit 1
+    fi
+    test ! -e "$STARTED"
+}
+assert_cacheless() {
+    assert_homebrew
+    test -f "$image_marker"
+    test ! -e "$git_cache"
+    test ! -e "$htdocs/img/.git"
+    test ! -e "$publish"
+    test ! -e "$stage"
+    test ! -e "$tmp/git-cache/.5etools-img-retired"
+    test "$(awk '{print $2}' "$image_marker")" = "$(git -C "$img_upstream" rev-parse HEAD)"
+}
+assert_no_image_clone() {
+    if grep 'clone .*\.5etools-img-stage/new' "$GIT_CALLS" >/dev/null; then
+        echo 'Unexpected image clone' >&2
+        cat "$GIT_CALLS" >&2
+        exit 1
+    fi
+}
+
+# Fresh installation in cacheless mode creates no persistent Git database.
+reset_fixture
+add_custom_homebrew
+rm -rf -- "$git_cache"
+export IMG_CACHE=FALSE
+run_ok
+assert_cacheless
+cmp "$img_upstream/second.png" "$htdocs/img/second.png"
+test ! -e "$htdocs/img/LICENSE"
+printf '%s\n' 'PASS: fresh cacheless install serves images without Git object database'
+
+# Restarts and source rebuilds query HEAD but do not clone unchanged images.
+: > "$GIT_CALLS"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+printf '%s\n' 'PASS: unchanged cacheless restart does not clone images'
+
+: > "$GIT_CALLS"
+printf '%s\n' '{"version":"1.0.0"}' > "$htdocs/package.json"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+test "$(jq -r .version "$htdocs/package.json")" = 2.0.0
+printf '%s\n' 'PASS: source rebuild retains unchanged cacheless images and Homebrew'
+
+# Upstream revision changes: obsolete files disappear and marker advances.
+git -C "$img_upstream" rm -q second.png
+printf '%s\n' cacheless-v3 > "$img_upstream/third.png"
+git -C "$img_upstream" add .
+git -C "$img_upstream" -c user.email=test@example.invalid -c user.name=Test commit -qm cacheless-v3
+run_ok
+assert_cacheless
+test ! -e "$htdocs/img/second.png"
+cmp "$img_upstream/third.png" "$htdocs/img/third.png"
+printf '%s\n' 'PASS: changed image revision replaces obsolete files'
+
+# Failed clone and failed publish keep the old images, revision and Homebrew.
+cp "$image_marker" "$tmp/old-revision"
+cp "$htdocs/img/third.png" "$tmp/old-image"
+printf '%s\n' cacheless-v4 > "$img_upstream/third.png"
+git -C "$img_upstream" add .
+git -C "$img_upstream" -c user.email=test@example.invalid -c user.name=Test commit -qm cacheless-v4
+FAIL_IMG_CLONE=1 run_bad
+cmp "$tmp/old-revision" "$image_marker"
+cmp "$tmp/old-image" "$htdocs/img/third.png"
+assert_homebrew
+test ! -e "$stage"
+test ! -e "$publish"
+printf '%s\n' 'PASS: failed cacheless clone preserves previous image revision'
+
+FAIL_IMG_PUBLISH=1 run_bad
+cmp "$tmp/old-revision" "$image_marker"
+cmp "$tmp/old-image" "$htdocs/img/third.png"
+assert_homebrew
+test ! -e "$publish"
+test ! -e "$stage"
+run_ok
+assert_cacheless
+cmp "$img_upstream/third.png" "$htdocs/img/third.png"
+printf '%s\n' 'PASS: failed final rename rolls back and retry updates images'
+
+# Recover the two possible states after a hard interruption during publish.
+mkdir "$publish"
+printf '%s\n' '5etools-docker image update v1' > "$publish/.managed"
+printf '%s\n' fake-new-revision > "$publish/expected"
+mv "$htdocs/img" "$publish/previous"
+mkdir "$publish/new"
+mkdir "$stage"
+printf '%s\n' '5etools-docker image update v1' > "$stage/.managed"
+: > "$GIT_CALLS"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+printf '%s\n' 'PASS: interrupted publish restores old image directory and removes stale staging'
+
+mkdir "$publish"
+printf '%s\n' '5etools-docker image update v1' > "$publish/.managed"
+cp "$image_marker" "$publish/expected"
+mkdir "$publish/previous"
+touch "$publish/previous/old-file"
+: > "$GIT_CALLS"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+printf '%s\n' 'PASS: interrupted post-publish cleanup removes previous image directory'
+
+# Existing cache: successful transition removes only the managed .git folder.
+IMG_CACHE=TRUE run_ok
+test -d "$git_cache/objects"
+test ! -e "$image_marker"
+touch "$tmp/git-cache/keep-unrelated"
+FAIL_IMG_CLONE=1 run_bad
+test -d "$git_cache/objects"
+cmp "$img_upstream/third.png" "$htdocs/img/third.png"
+assert_homebrew
+printf '%s\n' 'PASS: switching to cacheless mode retains legacy cache on failure'
+run_ok
+assert_cacheless
+test -f "$tmp/git-cache/keep-unrelated"
+printf '%s\n' 'PASS: successful migration removes old Git database but preserves unrelated cache files'
+
+# Skipped images and offline mode must not prune a previously enabled cache.
+IMG_CACHE=TRUE run_ok
+test -d "$git_cache/objects"
+IMG=FALSE run_ok
+test -d "$git_cache/objects"
+: > "$GIT_CALLS"
+rm -f -- "$STARTED"
+status=0
+OFFLINE_MODE=TRUE STOP_AT_HTTPD=1 IMG_CACHE=FALSE sh "$tmp/init.sh" > "$tmp/startup.log" 2>&1 || status=$?
+test "$status" = 99
+test -f "$STARTED"
+test -d "$git_cache/objects"
+test ! -s "$GIT_CALLS"
+assert_homebrew
+printf '%s\n' 'PASS: IMG=FALSE and OFFLINE_MODE do not remove or update existing image cache'
+
+# An unrelated cache must not be deleted even though the feature is enabled.
+if IMG_LINK="file://$tmp/other-images" sh "$tmp/init.sh" > "$tmp/startup.log" 2>&1; then
+    echo 'Expected unrelated cache to be rejected' >&2
+    exit 1
+fi
+test -d "$git_cache/objects"
+test "$(git --git-dir="$git_cache" config --get remote.origin.url)" = "$IMG_LINK"
+assert_homebrew
+printf '%s\n' 'PASS: unrelated persistent cache is not removed'
+
+# Returning to cacheless mode, then deleting only the image directory should
+# force a fresh checkout (marker cannot outlive the installed directory).
+run_ok
+assert_cacheless
+rm -rf -- "$htdocs/img"
+run_ok
+assert_cacheless
+printf '%s\n' 'PASS: missing cacheless image directory is reconstructed'
+
+# A reserved directory collision must not cause unrelated data loss.
+mkdir "$publish"
+touch "$publish/keep"
+run_bad
+test -f "$publish/keep"
+assert_homebrew
+rm -rf -- "$publish"
+printf '%s\n' 'PASS: an unrecognized reserved directory is not deleted'
+
+# A hard interruption during cache retirement cannot leave a damaged live
+# .git directory. Startup finishes deleting the already-retired cache.
+retired="$tmp/git-cache/.5etools-img-retired"
+mkdir -p "$retired/previous/objects"
+printf '%s\n' '5etools-docker image update v1' > "$retired/.managed"
+touch "$retired/previous/objects/partially-deleted-pack"
+: > "$GIT_CALLS"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+test -f "$tmp/git-cache/keep-unrelated"
+printf '%s\n' 'PASS: interrupted cache retirement is completed without downloading images'
+
+# A failed remote HEAD query keeps the installed images and revision intact.
+cp "$image_marker" "$tmp/old-revision"
+mv "$img_upstream" "$img_upstream-away"
+run_bad
+cmp "$tmp/old-revision" "$image_marker"
+test -f "$htdocs/img/third.png"
+test ! -e "$stage"
+assert_homebrew
+mv "$img_upstream-away" "$img_upstream"
+printf '%s\n' 'PASS: remote revision query failure does not alter installed images'
+
+# A different origin at the same commit needs a new clone when no cache exists.
+old_link="$IMG_LINK"
+IMG_LINK="file://$tmp/alternate-img-upstream"
+git clone -q "$old_link" "$tmp/alternate-img-upstream"
+: > "$GIT_CALLS"
+run_ok
+grep 'clone .*\.5etools-img-stage/new' "$GIT_CALLS" >/dev/null
+test "$(cat "$image_marker")" != "$(cat "$tmp/old-revision")"
+assert_homebrew
+test ! -e "$git_cache"
+IMG_LINK="$old_link"
+run_ok
+assert_cacheless
+printf '%s\n' 'PASS: changed origin forces a fresh checkout even at the same commit'
+
+# A custom source repository may supply img content. Normal IMG=FALSE
+# installs must still publish it; cacheless IMG=TRUE owns the entire img tree.
+mkdir "$tmp/upstream/img"
+printf '%s\n' source-image > "$tmp/upstream/img/source.png"
+git -C "$tmp/upstream" add .
+git -C "$tmp/upstream" -c user.email=test@example.invalid -c user.name=Test commit -qm source-with-image
+reset_fixture
+add_custom_homebrew
+IMG=FALSE run_ok
+test -f "$htdocs/img/source.png"
+assert_homebrew
+run_ok
+assert_cacheless
+test ! -e "$htdocs/img/source.png"
+: > "$GIT_CALLS"
+printf '%s\n' '{"version":"1.0.0"}' > "$htdocs/package.json"
+FAIL_IMG_CLONE=1 run_ok
+assert_no_image_clone
+assert_cacheless
+test ! -e "$htdocs/img/source.png"
+printf '%s\n' 'PASS: source-provided img works in disabled mode and cacheless mode owns its checkout'
