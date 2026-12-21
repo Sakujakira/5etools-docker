@@ -255,3 +255,22 @@ test -d "$htdocs/img/.git"
 test -d "$git_cache/objects"
 assert_homebrew
 printf '%s\n' 'PASS: unexpected webroot image metadata is not deleted or nested'
+
+# A custom image repository whose HEAD points to master must work on both
+# a fresh cache and subsequent updates.
+reset_fixture
+add_custom_homebrew
+rm -rf -- "$git_cache"
+git -C "$img_upstream" branch -m main master
+run_ok
+assert_homebrew
+test -f "$htdocs/img/second.png"
+test "$(git --git-dir="$git_cache" rev-parse refs/remotes/origin/master)" = "$(git -C "$img_upstream" rev-parse HEAD)"
+printf '%s\n' master-update > "$img_upstream/second.png"
+git -C "$img_upstream" add second.png
+git -C "$img_upstream" -c user.email=test@example.invalid -c user.name=Test commit -qm master-update
+run_ok
+cmp "$img_upstream/second.png" "$htdocs/img/second.png"
+test ! -e "$htdocs/img/.git"
+assert_homebrew
+printf '%s\n' 'PASS: fresh and existing image caches follow custom default branch'

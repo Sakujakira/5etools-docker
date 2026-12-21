@@ -243,8 +243,17 @@ if [ "$IMG" = "TRUE" ]; then
         printf '%s\n' 'IMG_LINK differs from the cached origin; inspect the cache before switching repositories.' >&2
         exit 1
     fi
-    img_git fetch --depth=1 --no-tags origin +refs/heads/main:refs/remotes/origin/main
-    img_git reset --hard refs/remotes/origin/main
+    # Follow the remote's default branch (including custom repositories
+    # using master or another branch), rather than hard-coding main.
+    img_remote_head=$(img_git ls-remote --symref --exit-code origin HEAD)
+    img_ref=$(printf '%s\n' "$img_remote_head" | awk '$1 == "ref:" && $3 == "HEAD" { print $2 }')
+    case "$img_ref" in
+        refs/heads/*) git check-ref-format "$img_ref" ;;
+        *) printf '%s\n' 'Cannot resolve image repository default branch.' >&2; exit 1 ;;
+    esac
+    img_tracking_ref="refs/remotes/origin/${img_ref#refs/heads/}"
+    img_git fetch --depth=1 --no-tags origin "+$img_ref:$img_tracking_ref"
+    img_git reset --hard "$img_tracking_ref"
     cleanup_working_img_directory
 fi
 
