@@ -115,8 +115,9 @@ docker stop test && docker rm test
 The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 - Builds multi-arch images (linux/amd64, linux/arm64) using QEMU and buildx
 - Pushes to GHCR (`ghcr.io/<repo>`) and Docker Hub (`docker.io/<username>/5etools-docker`)
-- Triggers on push to main branch (excluding changes to .github/**, docker-compose.yml, *.md, .gitignore, .dockerignore)
-- Can be manually triggered via workflow_dispatch
+- Triggers on relevant pushes and PRs to `main`, stable Git tags (`vMAJOR.MINOR.PATCH`), and the daily base-image rebuild
+- Stable Git tags publish full and minor SemVer image tags (for example `0.9.0` and `0.9`) plus the SHA tag. Only main builds update `latest` and `main`; the scheduled build does not move numbered tags.
+- Can be manually triggered via workflow_dispatch; a feature-branch dispatch validates without publishing.
 - **Automated Security Scanning:** Trivy scans every build using image digest from Docker Hub
 - **SARIF Upload:** Vulnerability results automatically uploaded to GitHub Security tab
 - **Build Cache:** Uses GitHub Actions cache for faster multi-arch builds
@@ -124,15 +125,13 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 **Trivy Vulnerability Scanner:**
 1. **Primary Scan:** Scans pushed image using digest (`@sha256:...`) from build output
    - Scans for OS and library vulnerabilities
-   - Reports Critical, High, and Medium severity CVEs
-   - Uses `ignore-unfixed: true` to focus on actionable vulnerabilities
+   - Reports vulnerabilities at all severities, including issues without an upstream fix (`ignore-unfixed: false`)
    - Uploads SARIF results to GitHub Security tab
    - Exit code 0 (doesn't fail build, only reports)
 
-2. **Summary Scan:** Generates human-readable table of Critical/High CVEs
-   - Scans `:latest` tag for quick summary
-   - Exit code 1 if critical/high vulnerabilities found
-   - Uses `continue-on-error: true` to avoid blocking workflow
+2. **Summary Scan:** Generates a human-readable vulnerability table
+   - Scans the same newly published image digest, including release builds
+   - Reports findings without failing the workflow (`exit-code: '0'`)
 
 **Dependabot Configuration:**
 - Monitors Docker base image updates (daily checks)
@@ -308,5 +307,5 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 
 **For CI/CD changes:**
 - Test with workflow_dispatch before merging
-- Changes to .github/**, docker-compose.yml, *.md, .gitignore, .dockerignore are ignored by CI trigger (use workflow_dispatch)
+- Changes limited to docker-compose.yml, *.md, .gitignore, or .dockerignore are ignored by branch/PR triggers (use workflow_dispatch; workflow changes themselves trigger CI).
 - Documentation updates don't trigger builds automatically
