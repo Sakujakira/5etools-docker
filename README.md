@@ -181,14 +181,26 @@ Controls whether to download image files alongside the main content.
 
 ```yaml
 environment:
-  - IMG=TRUE   # Download images (~2GB, takes longer)
+  - IMG=TRUE   # Download images (several GB, size varies by upstream version)
   - IMG=FALSE  # Skip images (default, faster startup)
 ```
 
 - `TRUE`: Clones image repository from https://github.com/5etools-mirror-3/5etools-img
-- `FALSE`: Main content only, no artwork/maps (faster, smaller)
+- `FALSE`: Skip image repository updates. Existing images and cache data are not automatically deleted on a same-version restart.
 
-The container uses a git cache to speed up subsequent image updates.
+Image files are served from `htdocs/img`; Git objects and metadata live in the
+separate `git-cache` volume. The cache keeps a packed copy of image data for
+incremental updates, so total storage is larger than the served image files
+alone. Existing caches from prior releases are reused in place. If `IMG_LINK`
+changes, inspect/backup the existing cache and use a separate cache for the new
+repository; the entrypoint will not silently switch an existing cache.
+
+Online source rebuilds use a temporary staging directory outside `htdocs`,
+including an npm download cache that is removed with staging on normal exit.
+Allow free disk space for the old site, the new build and dependencies, as well
+as temporary Git objects during image updates. Staging and npm cache cleanup
+does not remove an existing `/root/.npm` from older container versions.
+Do not share a writable image cache between concurrently running instances.
 
 ### OFFLINE_MODE (default: FALSE)
 Skip GitHub updates and use existing built files.
