@@ -43,7 +43,6 @@ print_startup_info() {
 
 # Since there are multiple places where we need to configure git, we will use a function to do it. This ensures that all git operations use the same configuration and reduces code duplication.
 init_git() {
-    git config --global core.compression 0 # Disable compression to speed up git operations, since we are throwing away the .git directory after pulling the latest version, we don't need the compression and it can actually slow down the process.
     git config --global http.postBuffer 524288000 # Set postBuffer to 500MB to prevent issues with large repositories
     git config --global user.email "autodeploy@localhost"
     git config --global user.name "AutoDeploy"
@@ -107,7 +106,11 @@ rebuild_project() (
     trap 'rm -rf -- "$stage"' 0
     trap 'exit 1' HUP INT TERM
 
-    cd "$stage"
+    # Keep npm download data inside the disposable staging tree, not in
+    # /root/.npm (which survives a restart of the same container).
+    export npm_config_cache="$stage/npm-cache"
+    mkdir "$stage/src"
+    cd "$stage/src"
     init_git
     build_project
     # Do not publish a build with missing or malformed version metadata.
@@ -139,11 +142,8 @@ rebuild_project() (
 )
 
 cleanup_working_img_directory() {
-    # Since the img Repo is very large, we will move the .git directory to a different location to save space and reduce the attack surface. 
-    # We will also remove any other files that are not needed for the server to run, such as README.md or LICENSE files.
-    if [ -d /usr/local/apache2/htdocs/img/.git ]; then
-        mv /usr/local/apache2/htdocs/img/.git /root/.cache/git/.git
-    fi
+    # Git metadata stays outside the document root throughout the update.
+    # Remove files that are not needed by the server.
     rm -rf /usr/local/apache2/htdocs/img/LICENSE \
         /usr/local/apache2/htdocs/img/.github \
         /usr/local/apache2/htdocs/img/.gitignore \
@@ -215,33 +215,37 @@ else
     exit 1
 fi
 
-# Since the img Project doesnt have package.json, we can't check for the version.
-# Instead, we will pull the Project information from the API and save it to a file. 
-# If the file already exists, we will check if the version matches the remote version. 
-# If it doesn't match, we will pull the new version. If it does match, we will skip pulling the new version.
-# Since this Repo is very large, we will use git but with --depth=1 to only pull the latest version without the history.
-# This should reduce the amount of data we need to download and speed up the process.
-# From a security perspective, we should move everything that could contain sensitive metadata to a different directory
-# and only temporarily retrieve it to the working directory when the container starts.  
-# Since we are throwing away the .git directory from 5etools-src we cant use git submodules to manage the img Repo, but
-#  we can still use git to pull the latest version of the img Repo and then move away the .git directory. 
-if [ "$IMG" = "TRUE" ]; then # if user wants images
-    if [ -d /root/.cache/git/.git ]; then
-        printf " === Existing git cache for img repository found, using it to speed up the pull\n"
-        mkdir -p /usr/local/apache2/htdocs/img
-        mv /root/.cache/git/.git /usr/local/apache2/htdocs/img/.git
-        git -C /usr/local/apache2/htdocs/img fetch --depth=1 origin main && git -C /usr/local/apache2/htdocs/img reset --hard origin/main
-        cleanup_working_img_directory
-    else
-        printf " === No existing git cache for img repository, creating one\n"
-        printf " === This will take a while, since the img repository is very large.\n"
-        mkdir -p /root/.cache/git
-        printf " === Cloning img repository (%s) into /usr/local/apache2/htdocs/img ...\n" "$IMG_LINK"
-        git clone --depth=1 --progress "$IMG_LINK" /usr/local/apache2/htdocs/img
-        printf " === Img repository clone complete. Current HEAD:\n"
-        git -C /usr/local/apache2/htdocs/img rev-parse --short HEAD || true
-        cleanup_working_img_directory
-    fi  
+# Use the existing cache format, but operate on the image worktree directly.
+# Fetch/reset are separate commands so a failed fetch cannot start Apache.
+if [ "$IMG" = "TRUE" ]; then
+    img_dir=/usr/local/apache2/htdocs/img
+    img_git_dir=/root/.cache/git/.git
+    if [ -e "$img_dir/.git" ] || [ -L "$img_dir/.git" ]; then
+        printf '%s\n' 'Unexpected image .git in document root; inspect interrupted update before proceeding.' >&2
+        exit 1
+    fi
+
+    mkdir -p "$img_dir" /root/.cache/git
+    if [ ! -e "$img_git_dir" ]; then
+        git init --bare --initial-branch=main "$img_git_dir"
+    fi
+
+    # Legacy caches are non-bare repositories; specifying both paths works
+    # without migrating or copying their multi-GB object database.
+    img_git() {
+        git -c core.compression=6 --git-dir="$img_git_dir" --work-tree="$img_dir" "$@"
+    }
+    img_git rev-parse --git-dir >/dev/null
+    img_origin=$(img_git config --get remote.origin.url) || img_origin=
+    if [ -z "$img_origin" ]; then
+        img_git config remote.origin.url "$IMG_LINK"
+    elif [ "$img_origin" != "$IMG_LINK" ]; then
+        printf '%s\n' 'IMG_LINK differs from the cached origin; inspect the cache before switching repositories.' >&2
+        exit 1
+    fi
+    img_git fetch --depth=1 --no-tags origin +refs/heads/main:refs/remotes/origin/main
+    img_git reset --hard refs/remotes/origin/main
+    cleanup_working_img_directory
 fi
 
 # Since git ran as root, we need to change ownership of the htdocs and logs directories to the non-root user.
