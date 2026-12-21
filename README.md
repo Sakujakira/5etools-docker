@@ -50,16 +50,22 @@ Alpine Linux is purpose-built for containers with minimal bloat. The smaller foo
 This project implements comprehensive automated security monitoring:
 
 **Continuous Integration/Deployment:**
-- Multi-architecture builds (linux/amd64, linux/arm64) on relevant pushes/PRs to `main`, manual dispatches, and a daily scheduled rebuild at 04:17 UTC
-- Automated builds pushed to both GitHub Container Registry and Docker Hub
+- Multi-architecture builds (linux/amd64, linux/arm64) on relevant pushes/PRs to `main`, stable Git tags, manual dispatches, and a daily scheduled rebuild at 04:17 UTC
+- Published builds pushed to both GitHub Container Registry and Docker Hub; pull requests and manually dispatched feature branches validate without pushing
 - Docker Buildx pulls the current moving base image before every build while retaining build caching for unchanged layers
+
+**Docker image versioning:**
+- Push a stable semantic Git tag (for example `v0.9.0`) on the intended release commit to publish `:0.9.0`, `:0.9`, and a `:sha-…` tag to both registries. GitHub Releases that create a new tag also trigger this build.
+- Main branch builds (including the daily security rebuild) publish `:latest`, `:main`, and `:sha-…`. Release builds do not change `:latest` or `:main`.
+- `:0.9` is a moving minor-series alias; publishing an older patch again can move it back. Use an exact patch tag for a specific source release, or pin the image digest for an immutable image. Numbered tags are not updated by the daily main rebuild.
+- The Docker image version describes this container wrapper, not the 5eTools content downloaded at startup. Create the Git tag after the workflow change is merged; pre-release Git tags are not published by this workflow.
 
 **Automated Vulnerability Scanning:**
 - **Trivy scanner** runs after every published build (push, schedule, or manual dispatch)
 - Scans for OS and library vulnerabilities (Critical, High, Medium severity)
 - Results automatically uploaded to GitHub Security tab as SARIF reports
 - Build artifacts are scanned using image digest for accuracy
-- Secondary summary report highlights Critical/High vulnerabilities without manufacturing a failed workflow step
+- Secondary summary report scans the same image digest without manufacturing a failed workflow step
 
 **Dependency Management:**
 - **Dependabot** monitors declared Docker and GitHub Actions dependencies daily/weekly

@@ -157,7 +157,7 @@ This document tracks planned improvements and enhancements for the project.
 
 #### CI/CD
 - [ ] **Add release automation**
-  - Semantic versioning tags
+  - [x] Publish semantic Docker image tags from stable Git tags
   - Automated changelog generation
   - GitHub Releases with build artifacts
   - Release notes template
