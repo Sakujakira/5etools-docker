@@ -129,7 +129,7 @@ Files persist in Docker-managed named volumes. Use `docker-compose down -v` to r
 By default, the container uses **Docker-managed named volumes** for data persistence:
 - `htdocs`: Built 5eTools files
 - `logs`: Apache logs
-- `git-cache`: Git repository cache for faster image updates
+- `git-cache`: Git repository cache for faster image updates (empty apart from unrelated/temporary files in cacheless mode)
 
 This is the recommended approach as it:
 - Persists data between container restarts
@@ -188,8 +188,8 @@ environment:
 - `TRUE`: Clones image repository from https://github.com/5etools-mirror-3/5etools-img
 - `FALSE`: Skip image repository updates. Existing images and cache data are not automatically deleted on a same-version restart.
 
-Image files are served from `htdocs/img`; Git objects and metadata live in the
-separate `git-cache` volume. The cache keeps a packed copy of image data for
+Image files are served from `htdocs/img`; by default Git objects and metadata
+live in the separate `git-cache` volume. The cache keeps a packed copy of image data for
 incremental updates, so total storage is larger than the served image files
 alone. Existing caches from prior releases are reused in place. If `IMG_LINK`
 changes, inspect/backup the existing cache and use a separate cache for the new
@@ -201,6 +201,52 @@ Allow free disk space for the old site, the new build and dependencies, as well
 as temporary Git objects during image updates. Staging and npm cache cleanup
 does not remove an existing `/root/.npm` from older container versions.
 Do not share a writable image cache between concurrently running instances.
+
+### IMG_CACHE (default: TRUE)
+
+Applies only when `IMG=TRUE` in online mode.
+
+```yaml
+environment:
+  - IMG=TRUE
+  - IMG_CACHE=FALSE
+```
+
+| Mode | Persistent image storage | Update behavior |
+| --- | --- | --- |
+| `TRUE` (default) | Checked-out images and packed Git objects | Incremental Git fetch/reset |
+| `FALSE` | Checked-out images and a small revision marker | Query the remote HEAD; download a shallow checkout only when it changes |
+
+With `IMG_CACHE=FALSE`, a user opting in on an existing installation gets a
+complete staged image checkout. Only after successful publication is the
+existing, regenerable `/root/.cache/git/.git` for the configured image origin
+removed. The named cache volume itself and unrelated files in it are kept.
+A different or unrecognized cache origin is rejected rather than deleted.
+Switching back to `TRUE` rebuilds the Git cache.
+
+Cacheless mode manages the entire `htdocs/img` directory as an image-repository
+checkout; keep custom content under `homebrew`, not in `img`. It preserves
+installed images during source-only rebuilds. The hidden file
+`htdocs/img/.5etools-img-revision` records the installed commit and a hash of
+the origin URL (not the URL). Delete that marker to force an image reinstall if
+individual image files have been manually removed or damaged.
+
+The new checkout is staged outside the webroot, stripped of its Git metadata,
+then copied to a temporary directory on the same htdocs filesystem before the
+old image directory is replaced. An interrupted replacement is recovered on
+the next start. This requires normal htdocs and git-cache mounts; do not mount
+`htdocs/img` or nested directories separately, and do not share writable
+htdocs or cache volumes among concurrent containers. Reserve
+`.5etools-img-publish` in htdocs, `.5etools-img-stage` beside htdocs and
+`.5etools-img-retired` in git-cache for interrupted-update recovery.
+
+**Disk-space tradeoff:** cacheless mode eliminates the persistent Git object
+database but may need substantial temporary free space for both old and new
+images and a temporary shallow clone. The first switch from cached mode
+temporarily retains the old cache as well. Updates require a full shallow
+checkout rather than an incremental fetch. An unchanged remote revision skips
+the clone, even on a source-only rebuild. Offline mode and `IMG=FALSE` skip
+image updates and do not purge a live Git cache.
 
 ### OFFLINE_MODE (default: FALSE)
 Skip GitHub updates and use existing built files.

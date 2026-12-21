@@ -15,6 +15,7 @@ services:
      - 8080:80/tcp
     environment:
      #- IMG=FALSE # Optional. Default to FALSE. Set to TRUE to pull images from https://github.com/5etools-mirror-3/5etools-img
+     #- IMG_CACHE=FALSE # Optional. Default to TRUE. With IMG=TRUE, keep only checked-out images; remove the previous managed Git cache after a successful install.
      #- OFFLINE_MODE=TRUE # Optional. Default to FALSE Disables checking for new updates.
      #- NPM_AUDIT_FORCE_FIX=TRUE # Optional. Default to FALSE. Set to TRUE to run npm audit fix with --force flag using this can potentially introduce breaking changes, so use with caution. This is useful to fix vulnerabilities that cannot be fixed with the regular npm audit fix command.
      #- SEO_OPTION=TRUE # Optional. Default to FALSE. Set to TRUE to build SEO optimized version of the site. See https://wiki.tercept.net/en/5eTools/InstallGuide for more information.

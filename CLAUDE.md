@@ -21,7 +21,8 @@ This is a Docker containerization of 5etools (D&D 5th edition tools) based on Al
    - Removes build artifacts and git metadata (.git, .github, node_modules, etc.) for security
 4. Optionally clones images repository if IMG=TRUE:
    - Uses git cache at `/root/.cache/git` to speed up subsequent pulls
-   - Moves .git directory to cache after clone/update to reduce attack surface
+   - By default, operates on Git metadata in the cache using explicit --git-dir/--work-tree; never moves .git through the webroot
+   - With IMG_CACHE=FALSE, compares the remote HEAD against the installed revision marker, stages a full shallow checkout only on change, publishes on the htdocs filesystem, and removes the managed cache after successful publication
 5. Completes all git operations as root (required for permissions)
 6. Sets ownership of htdocs and logs directories to PUID:PGID (after all operations)
 7. Modifies Apache httpd.conf to set User/Group directives to PUID/PGID
@@ -150,6 +151,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 - `DL_LINK` (default: https://github.com/5etools-mirror-3/5etools-src.git) - Source repository
 - `IMG_LINK` (default: https://github.com/5etools-mirror-3/5etools-img.git) - Image repository
 - `IMG` (default: FALSE) - Whether to pull image files from GitHub (no longer uses git submodule)
+- `IMG_CACHE` (default: TRUE) - Cacheless mode (FALSE) retains only the checked-out images and their revision marker; preserves them on source rebuild and does not prune caches during offline/skipped image updates
 - `OFFLINE_MODE` (default: FALSE) - Skip GitHub API/repository updates, use existing files
 - `SEO_OPTION` (default: FALSE) - Build SEO-optimized version using `npm run build:seo`
 - `NPM_AUDIT_FORCE_FIX` (default: FALSE) - Run `npm audit fix --force` (caution: may introduce breaking changes)
@@ -165,7 +167,9 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
   - `init_git()` - Initializes git configuration (safe.directory, user, shallow clone)
   - `build_project()` - Runs npm build process (ci, audit fix, build:sw:prod, optional SEO build)
   - `cleanup_working_build_directory()` - Removes build artifacts and git metadata for security
-  - `cleanup_working_img_directory()` - Moves img .git to cache and removes unnecessary files
+  - `cleanup_working_img_directory()` - Removes unnecessary files from the specified image checkout
+  - `update_images_without_cache()` - Checks HEAD, stages and publishes image checkout, retires matching managed cache only after success
+  - `recover_image_publish()` / `cleanup_retired_image_cache()` - Recover interrupted cacheless publication and finish already-authorized cleanup
   - `start_httpd_workers_unprevileged()` - Configures and starts Apache
 - Creates user/group dynamically (idempotent with `2>/dev/null || true` to handle container restarts)
 - **Version detection:** Uses GitHub API (not git commands) to check remote version
@@ -180,9 +184,11 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 - **Security cleanup:** Removes .git, .github, node_modules, and other artifacts after build
 - **Image handling (IMG=TRUE):**
   - No longer uses git submodules
-  - Clones to `/usr/local/apache2/htdocs/img`
-  - Moves .git to `/root/.cache/git` for faster subsequent updates
-  - Reuses cached .git on container restarts
+  - Serves images from `/usr/local/apache2/htdocs/img`
+  - Cached mode keeps .git in `/root/.cache/git/.git` and follows the remote default branch
+  - Cacheless mode uses a temporary clone and persists only the image files and revision marker; no persistent .git after a successful install
+  - Treat img as an upstream-managed directory; keep Homebrew separate
+  - Do not share writable htdocs or git-cache between concurrently running containers; cacheless mode requires no nested mounts under img or .git
 - **Critical:** Sets ownership of htdocs and logs directories to PUID:PGID AFTER all operations complete
 - Modifies Apache httpd.conf User/Group directives via `sed` to match PUID/PGID
 - Starts `httpd-foreground` (Apache master as root, workers as PUID:PGID - Apache's native privilege dropping)
@@ -219,18 +225,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
    chown -R "$PUID":"$PGID" /usr/local/apache2/logs
    ```
 
-3. ✅ **Image repository handling** - No longer uses submodules, uses git cache instead:
-   ```sh
-   if [ -d /root/.cache/git/.git ]; then
-       mkdir -p /usr/local/apache2/htdocs/img
-       mv /root/.cache/git/.git /usr/local/apache2/htdocs/img/.git
-       git -C /usr/local/apache2/htdocs/img fetch --depth=1 origin main && git -C /usr/local/apache2/htdocs/img reset --hard origin/main
-       cleanup_working_img_directory
-   else
-       git clone --depth=1 "$IMG_LINK" /usr/local/apache2/htdocs/img
-       cleanup_working_img_directory
-   fi
-   ```
+3. **Image repository handling** - No submodules. Cached mode fetches and resets via explicit Git/worktree paths. Cacheless mode compares the remote HEAD and uses a recoverable directory replacement. The image revision marker records the actual checkout; the managed Git cache is retired only after installation succeeds. Run `sh tests/homebrew-rebuild.sh` for local regression scenarios; real Docker integration and disk usage still require separate testing.
 
 4. ✅ **Git operations** - Uses `git clone --depth=1` for initial clone, version comparison to avoid unnecessary rebuilds
 
@@ -250,7 +245,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 
 10. ✅ **Version detection** - Uses GitHub API via curl (not git commands)
 
-11. ✅ **Git cache for images** - Reuses .git from `/root/.cache/git` to speed up updates
+11. **Git cache for images** - Reuses .git in `/root/.cache/git` by default; cacheless mode removes the matching managed database after successful publication
 
 12. ✅ **IS_DEPLOYED quoting** - Properly quotes VERSION in sed replacement: `"'"${VERSION}"'"`
 
@@ -298,7 +293,7 @@ The GitHub Actions workflow (`.github/workflows/ci_cd.yml`) automatically:
 6. **Critical:** `chown` must happen AFTER all operations (git, npm builds, cleanup) to ensure proper file ownership
 7. Apache httpd.conf User/Group directives must be set before starting httpd
 8. **Build process:** npm ci → npm audit fix → npm run build:sw:prod → optional SEO build → cleanup
-9. **Git cache:** Ensure img repository .git is properly cached/restored from `/root/.cache/git`
+9. **Git cache:** Test IMG_CACHE=TRUE and FALSE, migration, unchanged restart/source rebuild, failed clone, failed publication and interruption recovery; .git must remain outside the webroot
 10. Test version comparison logic (local vs remote package.json)
 11. **IS_DEPLOYED:** Verify proper quoting in sed command for js/utils.js modification
 
